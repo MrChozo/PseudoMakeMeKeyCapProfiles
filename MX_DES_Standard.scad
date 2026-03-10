@@ -10,17 +10,65 @@ use <skin.scad>
 Version 2: Eliptical Rectangle
 */
 
-mirror([0,0,0])keycap(
-  keyID  = 1, //change profile refer to KeyParameters Struct
-  cutLen = 0, //Don't change. for chopped caps
-  Stem   = true, //tusn on shell and stems
-  Dish   = true, //turn on dish cut
-  Stab   = 0, 
-  visualizeDish = false, // turn on debug visual of Dish 
-  crossSection  = false, // center cut to check internal
-  homeDot = false, //turn on homedots
-  Legends = false
- );
+// =====================================================
+// FUSION 360 EXPORT EDITION - top level controls
+// =====================================================
+//
+// mode options:
+//   "preview"
+//   "outer_section"
+//   "inner_section"
+//   "top_outer"
+//   "bottom_outer"
+//   "top_inner"
+//   "bottom_inner"
+//   "stem"
+//   "dish_front_start"
+//   "dish_front_mid"
+//   "dish_front_end"
+//   "dish_back_start"
+//   "dish_back_mid"
+//   "dish_back_end"
+//   "dish_front_path"
+//   "dish_back_path"
+//   "table"
+//
+// Typical use:
+//   1) set mode = "outer_section", exportLayer = 0..layers, export as DXF
+//   2) repeat for more layers
+//   3) set mode = "inner_section", repeat
+//   4) export "stem"
+//   5) export dish helpers
+//   6) use mode = "table" and read the console output for Fusion placement data
+//
+mode = "preview";
+
+exportKeyID   = 4;
+exportLayer   = 20;   // 0..layers
+exportFn2D    = 96;   // higher than preview fn, better for DXF
+tableEvery    = 5;    // layer interval for table mode
+guideRibbon   = 0.20; // width of path-guide DXF ribbons in mm
+
+previewStem   = false;
+previewDish   = true;
+previewCutLen = 0;
+previewStab   = 0;
+
+if (mode == "preview") {
+    mirror([0,0,0]) keycap(
+      keyID  = exportKeyID,
+      cutLen = previewCutLen,
+      Stem   = previewStem,
+      Dish   = previewDish,
+      Stab   = previewStab,
+      visualizeDish = false,
+      crossSection  = false,
+      homeDot = false,
+      Legends = false
+    );
+} else {
+    fusion_export(mode, exportKeyID, exportLayer);
+}
  
 //Parameters
 wallthickness = 1.5; // 1.5 for norm, 1.25 for cast master
@@ -428,3 +476,306 @@ function elliptical_rectangle(a = [1,1], b =[1,1], fn=32) = [
     + [0, b[0]*sin(atan(b[0]/a[0]))]
     - [0, a[1]*sin(atan(a[1]/b[1]))]
 ]/2;
+
+
+// VVVVVVVVVVVVVV
+// Robot Addition
+// VVVVVVVVVVVVVV
+
+
+// =====================================================
+// FUSION 360 EXPORT EDITION - export helpers
+// =====================================================
+
+// ---------- basic helpers ----------
+function lerp(a, b, t) = a + (b-a)*t;
+function rev(v) = [for (i = [len(v)-1:-1:0]) v[i]];
+
+// These are the exact cap-section transforms already used by your model.
+// Use them in Fusion when placing imported DXFs on planes.
+function layer_pos(t, keyID) = CapTranslation(t, keyID);
+function layer_rot(t, keyID) = CapRotation(t, keyID);
+function layer_z  (t, keyID) = CapTranslation(t, keyID)[2];
+
+// Closed 2D section points
+function outer_profile_pts(t, keyID) =
+    elliptical_rectangle(
+        CapTransform(t, keyID),
+        b = CapRoundness(t, keyID),
+        fn = exportFn2D
+    );
+
+function inner_profile_pts(t, keyID) =
+    elliptical_rectangle(
+        InnerTransform(t, keyID),
+        b = CapRoundness(t, keyID),
+        fn = exportFn2D
+    );
+
+// ---------- dish profile helpers ----------
+// DishShape(a,b,...) already gives the dish section used by the model.
+// We reuse that for Fusion dish helper sketches.
+
+function front_arc_at(keyID, u) =
+    lerp(FrontInitArc(keyID), FrontFinArc(keyID), pow(u, FrontArcExpo(keyID)));
+
+function back_arc_at(keyID, u) =
+    lerp(BackInitArc(keyID), BackFinArc(keyID), pow(u, BackArcExpo(keyID)));
+
+function dish_profile_front_pts(keyID, u) =
+    DishShape(DishDepth(keyID), front_arc_at(keyID, u), 1, 0);
+
+function dish_profile_back_pts(keyID, u) =
+    DishShape(DishDepth(keyID), back_arc_at(keyID, u), 1, 0);
+
+// ---------- beginner-friendly dish path guides ----------
+// These are simple 2D guide paths that follow the same two-stage
+// forward/pitch logic as the original dish trajectories.
+//
+// They are not trying to recreate OpenSCAD's internal 3D transform matrices.
+// Instead, they give you easy guide curves for Fusion loft/sweep sketches.
+//
+// Coordinate system here:
+//   X = forward travel along the dish half
+//   Y = height change from pitch accumulation
+//
+// This is intentionally simple and easy to use in Fusion.
+
+function path_pt(f, ang) = [f*cos(ang), f*sin(ang)];
+
+function front_path_pts(keyID) =
+    let(
+        p0 = [0,0],
+        p1 = path_pt(FrontForward1(keyID), FrontPitch1(keyID)),
+        p2 = p1 + path_pt(FrontForward2(keyID), FrontPitch1(keyID)+FrontPitch2(keyID))
+    ) [p0, p1, p2];
+
+function back_path_pts(keyID) =
+    let(
+        p0 = [0,0],
+        p1 = path_pt(BackForward1(keyID), BackPitch1(keyID)),
+        p2 = p1 + path_pt(BackForward2(keyID), BackPitch1(keyID)+BackPitch2(keyID))
+    ) [p0, p1, p2];
+
+// ---------- 2D drawing modules ----------
+module closed_profile_2d(points) {
+    polygon(points);
+}
+
+// Thin ribbon so an open guide path can still be exported as DXF
+module guide_path_2d(points, width = 0.20) {
+    for (i = [0:len(points)-2]) {
+        hull() {
+            translate(points[i])     circle(d = width, $fn = 16);
+            translate(points[i + 1]) circle(d = width, $fn = 16);
+        }
+    }
+}
+
+// ---------- section exports ----------
+module outer_section_2d(t = 0, keyID = 0) {
+    closed_profile_2d(outer_profile_pts(t, keyID));
+}
+
+module inner_section_2d(t = 0, keyID = 0) {
+    closed_profile_2d(inner_profile_pts(t, keyID));
+}
+
+module top_outer_2d   (keyID = 0) outer_section_2d(t = layers, keyID = keyID);
+module bottom_outer_2d(keyID = 0) outer_section_2d(t = 0,      keyID = keyID);
+
+module top_inner_2d   (keyID = 0) inner_section_2d(t = layers, keyID = keyID);
+module bottom_inner_2d(keyID = 0) inner_section_2d(t = 0,      keyID = keyID);
+
+// ---------- stem export ----------
+module stem_profile_2d(sc = 1) {
+    polygon(stem_internal(sc));
+}
+
+// ---------- dish profile exports ----------
+// Export these as DXF and place them on angled construction planes in Fusion.
+//
+// Front half of dish:
+//   front start, mid, end  -> section sketches
+//   front path             -> guide curve
+//
+// Back half of dish:
+//   back start, mid, end   -> section sketches
+//   back path              -> guide curve
+//
+// In Fusion, use each half as a loft-cut or surface loft + thicken/cut.
+
+module dish_front_start_2d(keyID = 0) { closed_profile_2d(dish_profile_front_pts(keyID, 0.00)); }
+module dish_front_mid_2d  (keyID = 0) { closed_profile_2d(dish_profile_front_pts(keyID, 0.50)); }
+module dish_front_end_2d  (keyID = 0) { closed_profile_2d(dish_profile_front_pts(keyID, 1.00)); }
+
+module dish_back_start_2d(keyID = 0)  { closed_profile_2d(dish_profile_back_pts(keyID, 0.00)); }
+module dish_back_mid_2d  (keyID = 0)  { closed_profile_2d(dish_profile_back_pts(keyID, 0.50)); }
+module dish_back_end_2d  (keyID = 0)  { closed_profile_2d(dish_profile_back_pts(keyID, 1.00)); }
+
+module dish_front_path_2d(keyID = 0) {
+    guide_path_2d(front_path_pts(keyID), width = guideRibbon);
+}
+
+module dish_back_path_2d(keyID = 0) {
+    guide_path_2d(back_path_pts(keyID), width = guideRibbon);
+}
+
+// ---------- console tables for Fusion ----------
+module echo_cap_layer_row(t, keyID = 0) {
+    echo(str(
+        "CAP LAYER ", t,
+        " | pos=", layer_pos(t, keyID),
+        " | rot=", layer_rot(t, keyID),
+        " | z=", layer_z(t, keyID)
+    ));
+}
+
+module echo_cap_table(keyID = 0, every = 5) {
+    echo("========== CAP SECTION TABLE ==========");
+    echo(str("keyID = ", keyID));
+    echo(str("layers = 0..", layers));
+    for (t = [0:every:layers]) echo_cap_layer_row(t, keyID);
+    if ((layers % every) != 0) echo_cap_layer_row(layers, keyID);
+    echo("=======================================");
+}
+
+// These are the exact transforms used around the dish in your original model.
+module echo_dish_table(keyID = 0) {
+    echo("========== DISH PLACEMENT TABLE ==========");
+    echo(str("keyID = ", keyID));
+
+    echo("FRONT DISH:");
+    echo(str(
+        "  origin = ",
+        [-TopWidShift(keyID), 0.00001-TopLenShift(keyID), KeyHeight(keyID)-DishHeightDif(keyID)]
+    ));
+    echo(str(
+        "  rotations in this exact order:"
+    ));
+    echo(str(
+        "    rotate([0,", -YAngleSkew(keyID), ",0])"
+    ));
+    echo(str(
+        "    rotate([0,", -90+XAngleSkew(keyID), ",", 90-ZAngleSkew(keyID), "])"
+    ));
+
+    echo("BACK DISH:");
+    echo(str(
+        "  origin = ",
+        [-TopWidShift(keyID), -TopLenShift(keyID), KeyHeight(keyID)-DishHeightDif(keyID)]
+    ));
+    echo(str(
+        "  rotations in this exact order:"
+    ));
+    echo(str(
+        "    rotate([0,", -YAngleSkew(keyID), ",0])"
+    ));
+    echo(str(
+        "    rotate([0,", -90-XAngleSkew(keyID), ",", 270-ZAngleSkew(keyID), "])"
+    ));
+
+    echo("Suggested dish reconstruction sketches to export:");
+    echo("  front_path, front_start, front_mid, front_end");
+    echo("  back_path,  back_start,  back_mid,  back_end");
+    echo("===============================================");
+}
+
+module echo_export_name(mode, keyID, t = -1) {
+    if (t >= 0)
+        echo(str("EXPORT: ", mode, "_key", keyID, "_L", t, ".dxf"));
+    else
+        echo(str("EXPORT: ", mode, "_key", keyID, ".dxf"));
+}
+
+// ---------- master selector ----------
+module fusion_export(mode, keyID = 0, t = 0) {
+
+    if (mode == "outer_section") {
+        echo_export_name(mode, keyID, t);
+        echo_cap_layer_row(t, keyID);
+        outer_section_2d(t, keyID);
+
+    } else if (mode == "inner_section") {
+        echo_export_name(mode, keyID, t);
+        echo_cap_layer_row(t, keyID);
+        inner_section_2d(t, keyID);
+
+    } else if (mode == "top_outer") {
+        echo_export_name(mode, keyID);
+        echo_cap_layer_row(layers, keyID);
+        top_outer_2d(keyID);
+
+    } else if (mode == "bottom_outer") {
+        echo_export_name(mode, keyID);
+        echo_cap_layer_row(0, keyID);
+        bottom_outer_2d(keyID);
+
+    } else if (mode == "top_inner") {
+        echo_export_name(mode, keyID);
+        echo_cap_layer_row(layers, keyID);
+        top_inner_2d(keyID);
+
+    } else if (mode == "bottom_inner") {
+        echo_export_name(mode, keyID);
+        echo_cap_layer_row(0, keyID);
+        bottom_inner_2d(keyID);
+
+    } else if (mode == "stem") {
+        echo_export_name(mode, keyID);
+        stem_profile_2d();
+
+    } else if (mode == "dish_front_start") {
+        echo_export_name(mode, keyID);
+        echo_dish_table(keyID);
+        dish_front_start_2d(keyID);
+
+    } else if (mode == "dish_front_mid") {
+        echo_export_name(mode, keyID);
+        echo_dish_table(keyID);
+        dish_front_mid_2d(keyID);
+
+    } else if (mode == "dish_front_end") {
+        echo_export_name(mode, keyID);
+        echo_dish_table(keyID);
+        dish_front_end_2d(keyID);
+
+    } else if (mode == "dish_back_start") {
+        echo_export_name(mode, keyID);
+        echo_dish_table(keyID);
+        dish_back_start_2d(keyID);
+
+    } else if (mode == "dish_back_mid") {
+        echo_export_name(mode, keyID);
+        echo_dish_table(keyID);
+        dish_back_mid_2d(keyID);
+
+    } else if (mode == "dish_back_end") {
+        echo_export_name(mode, keyID);
+        echo_dish_table(keyID);
+        dish_back_end_2d(keyID);
+
+    } else if (mode == "dish_front_path") {
+        echo_export_name(mode, keyID);
+        echo_dish_table(keyID);
+        dish_front_path_2d(keyID);
+
+    } else if (mode == "dish_back_path") {
+        echo_export_name(mode, keyID);
+        echo_dish_table(keyID);
+        dish_back_path_2d(keyID);
+
+    } else if (mode == "table") {
+        echo_cap_table(keyID, tableEvery);
+        echo_dish_table(keyID);
+
+        // tiny invisible-ish marker so OpenSCAD has something to render
+        square([0.01, 0.01]);
+
+    } else {
+        echo(str("Unknown mode: ", mode));
+        square([1,1]);
+    }
+}
+
+
